@@ -53,7 +53,8 @@ DRINKS = ["fanta", "coke", "coca-cola", "sprite", "maltina", "amstel", "bottled 
 PAYMENT_ACCOUNTS = {"POS": "0XXXXXXX", "Transfer": "0XXXXXXX - Shalom Savory Spots", "Cash": "Pay on delivery / pickup"}
 
 print("Reading PDF + Indexing...")
-loader = PyPDFLoader("shalom_savory_spots.pdf")
+pdf_path = os.path.join(os.path.dirname(__file__), "shalom_savory_spots.pdf")
+loader = PyPDFLoader(pdf_path)
 docs = loader.load()
 splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=50)
 chunks = splitter.split_documents(docs)
