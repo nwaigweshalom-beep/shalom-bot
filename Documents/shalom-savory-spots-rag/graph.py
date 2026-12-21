@@ -1,6 +1,6 @@
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 from langgraph.graph import START, END, StateGraph, MessagesState
 from langchain_groq import ChatGroq
@@ -92,7 +92,7 @@ def get_qty(text, dish):
     word_to_num = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
     for w, n in word_to_num.items():
         text = re.sub(rf"\b{w}\b", str(n), text)
-    m = re.search(r"(\d+)\s*(?:packs?|x)?\s*(?:of\s+)?" + re.escape(dish), text)
+    m = re.search(r"(\d+)\s*(?:packs?|portions?|plates?|x)?\s*(?:of\s+)?" + re.escape(dish), text)
     if m:
         return int(m.group(1))
     return 1
@@ -108,7 +108,6 @@ def save_name(state: State):
             if len(name) < 15:
                 return {"name": name}
     return {}
-
 def delivery_and_calculate(state: State):
     raw = state["messages"][-1].content
     last = fix_typos(raw)
@@ -153,7 +152,7 @@ def delivery_and_calculate(state: State):
     elif any(x in last for x in ["cancel everything", "cancel all", "start over", "cancel my order", "cancel the order", "i don't want the order", "i dont want the order"]):
         return {"total": 0, "order_history": "", "delivery_location": "", "order_type": "", "payment_method": "", "payment_shown": False}
 
-    today = datetime.now().strftime("%A")
+    today = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%A")
     today_dishes = MENU_BY_DAY.get(today, [])
     allow_off_day = any(x in last for x in ["yes add", "add it anyway", "still want", "yes i want", "yes, add", "give me anyway", "i still want"])
 
@@ -199,7 +198,8 @@ def delivery_and_calculate(state: State):
 
     if is_ordering or "cancel" in last or is_replace:
         for dish, price in PRICES.items():
-            if dish in add_text:
+                if dish == "water" and "bottled water" in add_text:
+                    continue
                 if dish not in DRINKS and dish not in today_dishes and not allow_off_day:
                     print(f"[BLOCKED: {dish} is NOT for {today}, not added]")
                     continue
@@ -244,7 +244,7 @@ def chat_with_node(state: State):
     history_text = state.get("order_history", "")
     last_q = state["messages"][-1].content
     last_lower = last_q.lower()
-    today = datetime.now().strftime("%A")
+    today = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%A")
     today_menu = ", ".join(MENU_BY_DAY.get(today, []))
     display_name = f" {name}" if name else ""
     today_dishes_str = ", ".join([d.capitalize() for d in MENU_BY_DAY.get(today, [])])
