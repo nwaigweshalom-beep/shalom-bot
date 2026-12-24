@@ -7,7 +7,7 @@ from langchain_groq import ChatGroq
 from langchain_core.messages import AIMessage
 
 load_dotenv()
-model_llm = ChatGroq(model="llama-3.3-70b-versatile", api_key=os.getenv("GROQ_API_KEY"), temperature=0.0)
+model_llm = ChatGroq(model="llama-3.1-8b-instant", api_key=os.getenv("GROQ_API_KEY"), temperature=0.0)
 
 MENU_BY_DAY = {
     "Monday": ["jollof", "fried rice", "egusi"],
