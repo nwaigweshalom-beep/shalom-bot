@@ -191,7 +191,11 @@ def chat(state: State):
         return {"messages":[AIMessage(content=f"Hello{display}, welcome to Shalom Savory Spots! What can I offer you today? Today's menu is: {today_menu}.")]}
     if any(x in low for x in ["menu","what do you have","what is on"]):
         return {"messages":[AIMessage(content=f"Sir{display}, today's menu is: {today_menu}. What would you like to order?")]}
-
+        # Unknown item - Python answer, LLM no enter
+    if any(x in low for x in ["do you have","do you sell","do you sale","do you serve"]):
+        found = any(d in low for d in PRICES)
+        if not found:
+            return {"messages":[AIMessage(content=f"Sorry sir{display}, we do not sell that here. We are Shalom Savory Spots, we only sell food and drinks. Today we have {today_menu}. What would you like to order?")]}
     # Only here LLM fit talk, and prompt short with lock
     prompt = f"""You are a polite waiter for Shalom Savory Spots. Proper English only.
 Today is {today}. Today's menu ONLY: {today_menu}
