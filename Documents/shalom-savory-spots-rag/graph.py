@@ -4,14 +4,10 @@ from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 from langgraph.graph import START, END, StateGraph, MessagesState
 from langchain_groq import ChatGroq
-from langchain_community.document_loaders import PyPDFLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.vectorstores import FAISS
-from langchain_community.embeddings import HuggingFaceEmbeddings
+from langchain_core.messages import AIMessage
 
 load_dotenv()
-api_key = os.getenv("GROQ_API_KEY")
-model_llm = ChatGroq(model="openai/gpt-oss-20b", api_key=api_key, temperature=0.0)
+model_llm = ChatGroq(model="llama-3.3-70b-versatile", api_key=os.getenv("GROQ_API_KEY"), temperature=0.0)
 
 MENU_BY_DAY = {
     "Monday": ["jollof", "fried rice", "egusi"],
@@ -33,35 +29,20 @@ PRICES = {
     "jollof": 3500, "fried rice": 3500, "egusi": 3000,
     "white rice": 3200, "ogbono": 2800, "catfish": 4500,
     "ofada": 4000, "bitterleaf": 3000, "goat meat": 4000,
-    "oha": 3000, "grilled fish": 5500, "okro": 2500,
-    "grilled chicken": 5000,
-    "fanta": 1000, "coke": 1000, "coca-cola": 1000, "sprite": 1000,
+    "oha": 3000, "grilled fish": 5500, "okro": 2500, "grilled chicken": 5000,
+    "fanta": 1000, "coca-cola": 1000, "coke": 1000, "sprite": 1000,
     "maltina": 1500, "amstel": 1500, "bottled water": 500, "water": 500,
     "orange juice": 2000,
 }
 DELIVERY_AREAS = {
     "alihami": {"fee": 1500, "time": "30mins"},
-    "aliyami": {"fee": 1500, "time": "30mins"},
     "agbor-nta": {"fee": 2000, "time": "1hr"},
-    "abonta": {"fee": 2000, "time": "1hr"},
     "boji": {"fee": 1500, "time": "30mins"},
     "agbor town": {"fee": 500, "time": "30-45 mins"},
     "within agbor": {"fee": 500, "time": "30-45 mins"},
 }
 DRINKS = ["fanta", "coke", "coca-cola", "sprite", "maltina", "amstel", "bottled water", "water", "orange juice"]
-# *** REPLACE WITH YOUR REAL NUMBERS LATER ***
 PAYMENT_ACCOUNTS = {"POS": "0XXXXXXX", "Transfer": "0XXXXXXX - Shalom Savory Spots", "Cash": "Pay on delivery / pickup"}
-
-print("Reading PDF + Indexing...")
-pdf_path = os.path.join(os.path.dirname(__file__), "shalom_savory_spots.pdf")
-loader = PyPDFLoader(pdf_path)
-docs = loader.load()
-splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=50)
-chunks = splitter.split_documents(docs)
-embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
-db = FAISS.from_documents(chunks, embeddings)
-retriever = db.as_retriever(search_kwargs={"k": 5})
-print("Index ready!")
 
 class State(MessagesState):
     name: str
@@ -70,269 +51,163 @@ class State(MessagesState):
     payment_method: str
     payment_shown: bool
     total: int
-    menu_context: str
     order_history: str
+    blocked_dish: str
+    menu_context: str
+
+def today_name():
+    return (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%A")
 
 def fix_typos(t):
     t = t.lower()
-    t = t.replace("jellof", "jollof").replace("jolof", "jollof").replace("jelof", "jollof")
-    t = t.replace("jollof rice", "jollof").replace("pacs", "packs").replace("pac", "packs")
-    t = t.replace("obono", "ogbono").replace("oborno", "ogbono").replace("ogbono soup", "ogbono")
-    t = t.replace("gussy", "egusi").replace("gusi", "egusi")
-    t = t.replace("alfada", "ofada").replace("ofada rice", "ofada")
-    t = t.replace("egusi soup", "egusi").replace("catfish pepper soup", "catfish").replace("cat fish", "catfish")
-    t = t.replace("aliyami", "alihami").replace("abonta", "agbor-nta")
-    t = t.replace("extra", "add").replace("panther", "fanta").replace("panta", "fanta")
-    t = t.replace("white rice burner", "white rice").replace("farther rice", "fried rice")
-    t = t.replace("mood of payment", "payment").replace("mode of payment", "payment")
+    reps = {"jellof":"jollof","jolof":"jollof","jollof rice":"jollof","obono":"ogbono","gussy":"egusi","alfada":"ofada","ofada rice":"ofada","cat fish":"catfish","aliyami":"alihami","abonta":"agbor-nta","panther":"fanta","panta":"fanta","extra":"add"}
+    for k, v in reps.items():
+        t = t.replace(k, v)
     return t
 
 def get_qty(text, dish):
-    text = text.lower()
-    word_to_num = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
-    for w, n in word_to_num.items():
+    for w, n in {"one":1,"two":2,"three":3,"four":4,"five":5}.items():
         text = re.sub(rf"\b{w}\b", str(n), text)
     m = re.search(r"(\d+)\s*(?:packs?|portions?|plates?|x)?\s*(?:of\s+)?" + re.escape(dish), text)
-    if m:
-        return int(m.group(1))
-    return 1
+    return int(m.group(1)) if m else 1
 
 def save_name(state: State):
     last = state["messages"][-1].content.lower().strip()
     if "my name is" in last:
-        name = last.split("my name is")[-1].strip().split()[0].strip(".,!").capitalize()
-        return {"name": name}
-    if last.startswith("i'm ") or last.startswith("i am "):
-        if "coming" not in last and "pick" not in last and "delivery" not in last:
-            name = last.replace("i'm ", "").replace("i am ", "").strip().split()[0].strip(".,!").capitalize()
-            if len(name) < 15:
-                return {"name": name}
+        return {"name": last.split("my name is")[-1].strip().split()[0].strip(".,!").capitalize()}
     return {}
-def delivery_and_calculate(state: State):
-    raw = state["messages"][-1].content
-    last = fix_typos(raw)
-    old_total = state.get("total", 0) or 0
-    old_history = state.get("order_history", "") or ""
-    old_order_type = state.get("order_type", "") or ""
-    old_location = state.get("delivery_location", "") or ""
-    old_payment = state.get("payment_method", "") or ""
-    old_shown = state.get("payment_shown", False) or False
 
-    if "thank you" in last or last.strip() == "thanks":
-        return {"total": old_total, "order_history": old_history, "order_type": old_order_type, "delivery_location": old_location, "payment_method": old_payment, "payment_shown": old_shown}
+def calculate(state: State):
+    last = fix_typos(state["messages"][-1].content)
+    total = state.get("total", 0) or 0
+    history = state.get("order_history", "") or ""
+    order_type = state.get("order_type", "") or ""
+    location = state.get("delivery_location", "") or ""
+    payment = state.get("payment_method", "") or ""
+    shown = state.get("payment_shown", False) or False
+    blocked = ""
 
-    if last.strip() in ["paid", "i have paid", "i've paid", "done paying", "i have transferred"]:
-        return {"total": old_total, "order_history": old_history, "order_type": old_order_type, "delivery_location": old_location, "payment_method": old_payment, "payment_shown": True}
+    if "thank" in last:
+        return {"blocked_dish": ""}
+    if last.strip() in ["paid","i have paid","i've paid","i have transferred"]:
+        return {"payment_shown": True, "blocked_dish": ""}
+    if total > 0 and history and order_type and not payment:
+        if "pos" in last: return {"payment_method":"POS","payment_shown":False,"blocked_dish":""}
+        if "transfer" in last: return {"payment_method":"Transfer","payment_shown":False,"blocked_dish":""}
+        if "cash" in last: return {"payment_method":"Cash","payment_shown":False,"blocked_dish":""}
+    if any(x in last for x in ["cancel everything","cancel all","start over"]) or (("cancel my order" in last or "cancel the order" in last) and "i want" not in last and "instead" not in last):
+        return {"total":0,"order_history":"","delivery_location":"","order_type":"","payment_method":"","payment_shown":False,"blocked_dish":""}
+    if "cancel" in last and ("i want" in last or "instead" in last):
+        total, history, order_type, location, payment = 0, "", "", "", ""
+        last = "i want " + (last.split("i want")[-1] if "i want" in last else last.split("instead")[-1])
 
-    # PAYMENT - catch ANY way: "pos", "am paying with pos", "i will pay with pos"
-    if old_total > 0 and old_history and old_order_type and not old_payment:
-        if "pos" in last:
-            return {"total": old_total, "order_history": old_history, "order_type": old_order_type, "delivery_location": old_location, "payment_method": "POS", "payment_shown": False}
-        if "transfer" in last:
-            return {"total": old_total, "order_history": old_history, "order_type": old_order_type, "delivery_location": old_location, "payment_method": "Transfer", "payment_shown": False}
-        if "cash" in last:
-            return {"total": old_total, "order_history": old_history, "order_type": old_order_type, "delivery_location": old_location, "payment_method": "Cash", "payment_shown": False}
-
-    # *** REPLACE / CANCEL + NEW DISH - MUST COME FIRST ***
-    # "cancel my order, i want ogbono" -> wipe old, add ogbono
-    is_replace = "instead" in last or ("cancel" in last and any(x in last for x in ["i want", "give me", "i need"]))
-    if is_replace and "cancel" in last:
-        old_total = 0
-        old_history = ""
-        old_order_type = ""
-        old_location = ""
-        old_payment = ""
-        # Keep only the new dish part: "i want ogbono"
-        last = re.sub(r".*?cancel[^,]*,?\s*", "", last)
-        if not last:
-            last = "i want ogbono"
-        # Fall through to ordering below with cleared old order
-
-    # CANCEL EVERYTHING - ONLY if no new dish
-    elif any(x in last for x in ["cancel everything", "cancel all", "start over", "cancel my order", "cancel the order", "i don't want the order", "i dont want the order"]):
-        return {"total": 0, "order_history": "", "delivery_location": "", "order_type": "", "payment_method": "", "payment_shown": False}
-
-    today = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%A")
-    today_dishes = MENU_BY_DAY.get(today, [])
-    allow_off_day = any(x in last for x in ["yes add", "add it anyway", "still want", "yes i want", "yes, add", "give me anyway", "i still want"])
-
-    is_question = any(x in last for x in ["do you have", "do u have", "do you serve", "is there", "is it available", "do you sell", "have you got", "what do you have", "what is on", "what's on", "menu for today"])
-    is_ordering = any(x in last for x in ["give me", "i want", "i need", "i will take", "i'll take", "add", "order", "get me", "buy", "bring me", "let me have", "can i get", "can i have"])
+    is_question = any(x in last for x in ["do you have","do you serve","is there","what do you have","menu for today","what is on"])
+    is_ordering = any(x in last for x in ["give me","i want","i need","add","order","get me","bring me","can i get","can i have","i'll take","i will take"])
     if is_question and not is_ordering:
-        return {"total": old_total, "order_history": old_history, "order_type": old_order_type, "delivery_location": old_location, "payment_method": old_payment, "payment_shown": old_shown}
+        # check if they asked for off-day dish
+        for dish in PRICES:
+            if dish in last and dish not in DRINKS and dish not in MENU_BY_DAY.get(today_name(), []):
+                blocked = dish
+        return {"blocked_dish": blocked}
 
-    order_type = old_order_type
-    if "pick up" in last or "pickup" in last or "i will pick" in last or "i will come" in last or "coming for pickup" in last:
-        order_type = "pickup"
-        if "Delivery" in old_history:
-            m = re.search(r"Delivery .*? = N(\d+)", old_history)
-            if m:
-                old_total -= int(m.group(1))
-            old_history = re.sub(r"\| Delivery .*? = N\d+", "", old_history).strip(" |")
-            return {"total": old_total, "order_history": old_history, "order_type": "pickup", "delivery_location": "pickup", "payment_method": old_payment, "payment_shown": old_shown}
-    if "delivery" in last and old_history:
+    if "pickup" in last or "pick up" in last or "i will come" in last:
+        order_type, location = "pickup", "pickup"
+        m = re.search(r"Delivery .*? = N(\d+)", history)
+        if m:
+            total -= int(m.group(1))
+            history = re.sub(r"\s*\|\s*Delivery .*? = N\d+", "", history)
+    if "delivery" in last and history:
         order_type = "delivery"
 
-    total = old_total
-    history = old_history
-    # Cancel ONE item: "cancel jollof, give me fried rice"
-    if "cancel" in last and "cancel everything" not in last and "cancel the order" not in last and "cancel my order" not in last and not is_replace:
-        for dish, price in PRICES.items():
-            if dish in last:
-                qty = get_qty(last, dish)
-                m = re.search(r"(\d+)\s*x\s*" + re.escape(dish), history)
-                if m and ("give me" in last or "instead" in last):
-                    qty = int(m.group(1))
-                total -= price * qty
-                history = history.replace(f"{qty} x {dish} = N{price*qty}", "").replace("  ", " ").strip()
-                if total < 0: total = 0
+    today_dishes = MENU_BY_DAY.get(today_name(), [])
+    allow_off_day = any(x in last for x in ["yes add","add it anyway","still want","yes i want","give me anyway"])
+    new_items, food_add = [], 0
 
-    food_add = 0
-    new_items = []
-    add_text = last
-    if "cancel" in last and ("give me" in last or "instead" in last) and not is_replace:
-        if "give me" in last:
-            add_text = last.split("give me")[-1]
-        else:
-            add_text = last.split("instead")[-1]
-
-    if is_ordering or "cancel" in last or is_replace:
+    if is_ordering:
         for dish, price in PRICES.items():
-                if dish == "water" and "bottled water" in add_text:
-                    continue
-                if dish not in DRINKS and dish not in today_dishes and not allow_off_day:
-                    print(f"[BLOCKED: {dish} is NOT for {today}, not added]")
-                    continue
-                qty = get_qty(add_text, dish)
-                food_add += price * qty
-                new_items.append(f"{qty} x {dish} = N{price*qty}")
+            if dish not in last:
+                continue
+            if dish == "water" and "bottled water" in last:
+                continue
+            if dish == "coke" and "coca-cola" in last:
+                continue
+            if dish not in DRINKS and dish not in today_dishes and not allow_off_day:
+                blocked = dish
+                continue
+            qty = get_qty(last, dish)
+            food_add += price * qty
+            new_items.append(f"{qty} x {dish} = N{price*qty}")
 
     delivery_fee = 0
-    delivery_loc = old_location
     for area, details in DELIVERY_AREAS.items():
-        if area in last:
-            delivery_loc = area
-            order_type = "delivery"
+        if area in last and "Delivery" not in history:
+            location, order_type = area, "delivery"
             delivery_fee = 0 if (total + food_add) > 10000 else details["fee"]
             break
 
-    new_total = total + food_add + delivery_fee
-    new_history = history
+    total = total + food_add + delivery_fee
     if new_items:
-        new_history = (history + " | " + ", ".join(new_items)).strip(" |")
+        history = (history + " | " + ", ".join(new_items)).strip(" |")
     if delivery_fee > 0:
-        new_history += f" | Delivery {delivery_loc} = N{delivery_fee}"
-    if delivery_fee == 0 and delivery_loc and delivery_loc != "pickup" and "delivery" in last and "Delivery" not in new_history and old_location != delivery_loc:
-        new_history += f" | Delivery {delivery_loc} = FREE"
+        history += f" | Delivery {location} = N{delivery_fee}"
 
-    return {"delivery_location": delivery_loc, "total": new_total, "order_history": new_history, "order_type": order_type, "payment_method": old_payment, "payment_shown": old_shown}
+    return {"total":total,"order_history":history,"order_type":order_type,"delivery_location":location,"payment_method":payment,"payment_shown":shown,"blocked_dish":blocked}
 
-def retrieve_menu(state: State):
+def chat(state: State):
+    name = state.get("name","") or ""
+    display = f" {name}" if name else ""
+    total = state.get("total",0) or 0
+    history = state.get("order_history","") or ""
+    order_type = state.get("order_type","") or ""
+    location = state.get("delivery_location","") or ""
+    payment = state.get("payment_method","") or ""
+    shown = state.get("payment_shown",False)
+    blocked = state.get("blocked_dish","") or ""
     last = state["messages"][-1].content
-    found = retriever.invoke(last)
-    menu = "\n\n".join([d.page_content for d in found])
-    return {"menu_context": menu}
+    low = last.lower()
+    today = today_name()
+    today_menu = ", ".join([d.capitalize() for d in MENU_BY_DAY.get(today,[])]) or "Closed today"
 
-def chat_with_node(state: State):
-    menu = state.get("menu_context", "")
-    name = state.get("name", "")
-    location = state.get("delivery_location", "")
-    order_type = state.get("order_type", "")
-    payment = state.get("payment_method", "")
-    payment_shown = state.get("payment_shown", False)
-    total = state.get("total", 0) or 0
-    history_text = state.get("order_history", "")
-    last_q = state["messages"][-1].content
-    last_lower = last_q.lower()
-    today = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%A")
-    today_menu = ", ".join(MENU_BY_DAY.get(today, []))
-    display_name = f" {name}" if name else ""
-    today_dishes_str = ", ".join([d.capitalize() for d in MENU_BY_DAY.get(today, [])])
-    from langchain_core.messages import AIMessage
-
-    if last_lower.strip() in ["paid", "i have paid", "i've paid", "done paying", "i have transferred"]:
-        return {"messages": [AIMessage(content=f"Alright sir{display_name}, thank you for your patronage! We appreciate you, enjoy your meal!")]}
-
-    # PAYMENT just chosen - show account, NEVER greet again
-    if payment and not payment_shown and ("pos" in last_lower or "transfer" in last_lower or "cash" in last_lower):
-        acct = PAYMENT_ACCOUNTS.get(payment, "0XXXXXXX")
+    # All these replies na Python, LLM no fit hallucinate here
+    if low.strip() in ["paid","i have paid","i've paid","i have transferred"]:
+        return {"messages":[AIMessage(content=f"Alright sir{display}, thank you for your patronage! Enjoy your meal!")]}
+    if payment and not shown and any(x in low for x in ["pos","transfer","cash"]):
         if payment == "Cash":
-            return {"messages": [AIMessage(content="Okay sir, Cash, no problem. Please pay on delivery / pickup. Thank you sir, thank you for your patronage!")]}
-        return {"messages": [AIMessage(content=f"Okay sir, here is the {payment} account for payment: {acct}. Please let me know when you have paid.")]}
+            return {"messages":[AIMessage(content="Okay sir, Cash, no problem. Please pay on delivery / pickup. Thank you for your patronage!")]}
+        return {"messages":[AIMessage(content=f"Okay sir, here is the {payment} account: {PAYMENT_ACCOUNTS[payment]}. Please let me know when you have paid.")]}
+    if "thank" in low:
+        return {"messages":[AIMessage(content=f"You're welcome{display}, enjoy your meal! Thank you for choosing Shalom Savory Spots.")]}
+    if blocked:
+        return {"messages":[AIMessage(content=f"Sorry sir{display}, we do not have {blocked.capitalize()} today. {blocked.capitalize()} is only on {DISH_DAY_TEXT.get(blocked,'another day')}. Today we have {today_menu}. Would you like anything else, or should I add it anyway? Please say 'Yes, add it anyway'.")]}
+    if any(x in low for x in ["cancel everything","cancel my order","cancel the order"]) and "i want" not in low:
+        return {"messages":[AIMessage(content=f"Okay sir{display}, I have cancelled your order. What is the problem? Today we have {today_menu}. Would you like to order anything?")]}
+    if history and not order_type and any(x in low for x in ["give me","i want","add","order"]):
+        return {"messages":[AIMessage(content=f"Okay sir{display}, {history}. Your total is N{total}. Are you coming for pickup or delivery?")]}
+    if history and order_type == "delivery" and not location:
+        return {"messages":[AIMessage(content="Please send us your location for delivery.")]}
+    if history and (order_type == "pickup" or (order_type == "delivery" and location)) and not payment:
+        return {"messages":[AIMessage(content=f"Okay sir{display}, {history}. Your total is N{total}. Are you paying with Transfer or Cash or POS?")]}
+    if any(x in low for x in ["hello","hi","good morning","good afternoon","my name is"]):
+        return {"messages":[AIMessage(content=f"Hello{display}, welcome to Shalom Savory Spots! What can I offer you today? Today's menu is: {today_menu}.")]}
+    if any(x in low for x in ["menu","what do you have","what is on"]):
+        return {"messages":[AIMessage(content=f"Sir{display}, today's menu is: {today_menu}. What would you like to order?")]}
 
-    if "thank you" in last_lower or "thanks" in last_lower:
-        return {"messages": [AIMessage(content=f"You're welcome{display_name}, enjoy your meal! Thank you for choosing Shalom Savory Spots.")]}
-
-    # REPLACE: cancel + want new dish - give new dish, NOT ask problem
-    if "cancel" in last_lower and ("instead" in last_lower or "i want" in last_lower):
-        # Find which dish user wants
-        wanted = ""
-        for d in PRICES.keys():
-            if d in last_lower:
-                wanted = d.capitalize()
-        if wanted and history_text:
-            return {"messages": [AIMessage(content=f"Okay sir{display_name}, I have cancelled your previous order. Here is {wanted} for you. Your total is N{total}. Are you coming for pickup or delivery?")]}
-
-    # CANCEL EVERYTHING ALONE - ask problem, suggest ONLY today menu
-    if "instead" not in last_lower and "i want" not in last_lower and any(x in last_lower for x in ["cancel the order", "cancel my order", "cancel everything", "i don't want the order", "i dont want the order"]):
-        return {"messages": [AIMessage(content=f"Okay sir{display_name}, what is the problem? What would you like me to do? Would you like to order from today's menu? We have {today_dishes_str} today.")]}
-
-    is_close = any(w in last_lower for w in ["close order", "thats all", "that's all", "all for now", "that's it", "thats it", "no more", "done", "finish", "complete", "summarize", "summarize my order", "finalize"])
-    stage_instruction = ""
-    if history_text and not order_type and any(x in last_lower for x in ["give me", "i want", "add", "order"]):
-        stage_instruction = f"User just ordered. Say: 'Okay sir{display_name}, {history_text}, your total order is N{total}. Are you coming for pickup or delivery?' Use EXACT total N{total}. Then STOP."
-    elif history_text and order_type == "delivery" and not location:
-        stage_instruction = "User said delivery but no location yet. Say: 'Please send us your location for delivery.' Then STOP."
-    elif history_text and (order_type == "pickup" or (order_type == "delivery" and location)) and not payment:
-        if "pickup" in last_lower or "delivery" in last_lower or (location and location.lower() in last_lower) or "alihami" in last_lower:
-            stage_instruction = f"Pickup/delivery confirmed. Order: {history_text}, Total: N{total}. Ask: 'Sir, are you paying with Transfer or Cash or POS?' Use EXACT total N{total}. Then STOP."
-    elif is_close and not order_type:
-        stage_instruction = f"User said thats all, but we do NOT know pickup or delivery yet. Say: 'Your order is {history_text}. Are you coming for pickup or delivery?' Then STOP."
-    elif is_close and order_type and not payment:
-        stage_instruction = f"Summarize: {history_text}, Total N{total}, then ask: 'Sir, are you paying with Transfer or Cash or POS?' Use EXACT total N{total}. Then STOP."
-
-    prompt = f"""You are a friendly, polite waiter for Shalom Savory Spots. You MUST speak proper, clean English always. NEVER use Pidgin or broken English. NEVER say "you want make I", "I don cancel", "I don add". Say "Would you like me to", "I have cancelled", "I have added".
-Today is {today}. Today's menu is: {today_menu}.
-Customer name: {name}
-Delivery location: {location}
-Order type: {order_type}
-Payment method: {payment}
-TOTAL FROM PYTHON - ONLY TRUE TOTAL, USE THIS EXACT NUMBER, NEVER CALCULATE YOUR OWN: N{total}
-ORDER HISTORY: {history_text}
-MENU (from PDF):
-{menu}
-USER QUESTION: {last_q}
-{stage_instruction}
-RULES:
-- Speak proper English only. Be polite.
-- Greeting: If user say "Hello my name is John", say "Hello John, welcome to Shalom Savory Spots, what can I offer you today? Here is today's menu: {today_menu}"
-- NEVER greet again in the middle of an order. If user is already ordering / paying, do NOT say Hello welcome again.
-- Menu for today: ONLY today's menu ({today}).
-- NOT AVAILABLE - POLITE: "Sorry, we do not have [Dish] today. [Dish] is only on [Day(s)]. We only have [Today Menu] today. Would you like anything else?" DISH_DAY: {DISH_DAY_TEXT}
-- If user order dish NOT for today, ask "Would you still like it? Please say 'Yes, add it anyway' if you want it." DO NOT add unless they say yes.
-- Cancel one item: "Okay{display_name}, I have cancelled Jollof, I have added Fried Rice instead."
-- Add extra: Confirm you have added. Use PYTHON TOTAL.
-- CANCEL + NEW DISH: If user says cancel my order, I want Ogbono, say "Okay sir, I have cancelled your previous order. Here is Ogbono Soup for you. Your total is N{total}. Are you coming for pickup or delivery?"
-- CANCEL ALONE: Suggest ONLY today menu ({today_dishes_str}). Say: "Okay sir, what is the problem? What would you like me to do?"
-- PICKUP OR DELIVERY: After order, MUST say total (PYTHON TOTAL) + "Are you coming for pickup or delivery?"
-- If delivery, ask: "Please send us your location for delivery."
-- If pickup, say: "Okay, pickup, no delivery fee. Your total is N{total}."
-- PAYMENT: After pickup/delivery confirmed, MUST ask: "Sir, are you paying with Transfer or Cash or POS?"
-- SINGLE CALCULATION: NEVER calculate your own total. Use PYTHON TOTAL only.
-- ONLY ask "Would you like anything else?" if user is still ordering.
-- KNOW WHERE TO STOP. After "Thank you for your patronage", STOP.
-"""
-    response = model_llm.invoke(prompt)
-    return {"messages": [response]}
+    # Only here LLM fit talk, and prompt short with lock
+    prompt = f"""You are a polite waiter for Shalom Savory Spots. Proper English only.
+Today is {today}. Today's menu ONLY: {today_menu}
+Order: {history}
+Total from Python, use exactly if you mention it: N{total}
+User said: {last}
+Never invent dish, price, or service. If you don't know, say: "Sorry sir, I don't have that information. Today we have {today_menu}."
+Keep reply short, 2 sentences max."""
+    return {"messages":[model_llm.invoke(prompt)]}
 
 graph = StateGraph(State)
 graph.add_node("save_name", save_name)
-graph.add_node("delivery", delivery_and_calculate)
-graph.add_node("retrieve", retrieve_menu)
-graph.add_node("chat", chat_with_node)
+graph.add_node("calculate", calculate)
+graph.add_node("chat", chat)
 graph.add_edge(START, "save_name")
-graph.add_edge("save_name", "delivery")
-graph.add_edge("delivery", "retrieve")
-graph.add_edge("retrieve", "chat")
+graph.add_edge("save_name", "calculate")
+graph.add_edge("calculate", "chat")
 graph.add_edge("chat", END)
 app = graph.compile()
